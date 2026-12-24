@@ -5,10 +5,8 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -70,11 +68,11 @@ fun RelayAnimatedSwitch(
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val transition = updateTransition(targetState = checked, label = "relaySwitch")
-    val thumbOffset by transition.animateFloat(
-        transitionSpec = { spring(stiffness = Spring.StiffnessMedium) },
+    val thumbOffset by animateFloatAsState(
+        targetValue = if (checked) 20f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "thumbOffset"
-    ) { if (it) 20f else 0f }
+    )
 
     val trackColor = if (checked) TealSolid else HairlineBorder
     val thumbColor = if (checked) Color(0xFF05201D) else TextSecondary

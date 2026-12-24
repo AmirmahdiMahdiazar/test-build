@@ -90,17 +90,29 @@ fun MessagesScreen(
                             scope.launch {
                                 syncing = true
                                 syncStatus = "Syncing device SMS history..."
-                                val count = app.smsRepository.syncExistingSmsFromSystem(
-                                    onProgress = { imported ->
-                                        syncStatus = "Synced $imported messages..."
-                                    }
-                                )
-                                syncStatus = if (count > 0) {
-                                    "Imported $count new SMS messages"
-                                } else {
-                                    "Inbox is up to date"
+                                try {
+                                    val result = app.smsRepository.syncExistingSmsFromSystem(
+                                        onProgress = { imported ->
+                                            syncStatus = "Synced $imported messages..."
+                                        }
+                                    )
+                                    syncStatus = result.fold(
+                                        onSuccess = { count ->
+                                            if (count > 0) {
+                                                "Imported $count new SMS messages"
+                                            } else {
+                                                "Inbox is up to date"
+                                            }
+                                        },
+                                        onFailure = { error ->
+                                            "Sync failed: ${error.message ?: "Unknown error"}"
+                                        }
+                                    )
+                                } catch (error: Exception) {
+                                    syncStatus = "Sync failed: ${error.message ?: "Unknown error"}"
+                                } finally {
+                                    syncing = false
                                 }
-                                syncing = false
                             }
                         }
                     ) {
