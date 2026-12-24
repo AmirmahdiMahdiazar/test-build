@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Relay SMS</string>
+    <string name="channel_messages_name">Incoming Messages</string>
+    <string name="channel_messages_desc">Notifications for new incoming SMS messages.</string>
+    <string name="channel_forwarding_name">Automated Forwarding</string>
+    <string name="channel_forwarding_desc">Alerts for forwarded SMS rules and delivery failures.</string>
+</resources>
