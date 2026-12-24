@@ -15,7 +15,15 @@ enum class MessageStatus {
     SENDING,
     SENT,
     DELIVERED,
-    FAILED
+    FAILED;
+
+    fun rank(): Int = when (this) {
+        FAILED -> 0
+        SENDING -> 1
+        RECEIVED -> 2
+        SENT -> 2
+        DELIVERED -> 3
+    }
 }
 
 enum class ForwardStatus {
@@ -60,7 +68,11 @@ data class MonitoredConversationEntity(
 
 @Entity(
     tableName = "messages",
-    indices = [Index(value = ["address"]), Index(value = ["timestamp"])]
+    indices = [
+        Index(value = ["address"]),
+        Index(value = ["timestamp"]),
+        Index(value = ["telephonyId"])
+    ]
 )
 data class MessageEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -73,7 +85,12 @@ data class MessageEntity(
     val simSlot: Int = -1,
     val subscriptionId: Int = -1,
     val telephonyId: Long? = null,
-    val sequenceNumber: String? = null
+    val sequenceNumber: String? = null,
+    val expectedParts: Int = 1,
+    val sentParts: Int = 0,
+    val deliveredParts: Int = 0,
+    val statusDetail: String? = null,
+    val statusUpdatedAt: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "regex_rules")

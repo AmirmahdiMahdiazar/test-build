@@ -119,8 +119,23 @@ fun ConversationScreen(
             ) {
                 items(messages, key = { it.id }) { msg ->
                     val outgoing = msg.direction == MessageDirection.OUTGOING
+                    val statusLabel = when (msg.status) {
+                        com.relaysms.app.data.model.MessageStatus.SENDING -> "Sending"
+                        com.relaysms.app.data.model.MessageStatus.SENT -> "Sent"
+                        com.relaysms.app.data.model.MessageStatus.DELIVERED -> "Delivered"
+                        com.relaysms.app.data.model.MessageStatus.FAILED -> "Failed"
+                        com.relaysms.app.data.model.MessageStatus.RECEIVED -> "Received"
+                    }
+                    val statusColor = when (msg.status) {
+                        com.relaysms.app.data.model.MessageStatus.DELIVERED -> com.relaysms.app.ui.theme.StatusSuccess
+                        com.relaysms.app.data.model.MessageStatus.FAILED -> com.relaysms.app.ui.theme.StatusError
+                        com.relaysms.app.data.model.MessageStatus.SENDING -> com.relaysms.app.ui.theme.StatusWarning
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(),
                         horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start
                     ) {
                         Card(
@@ -128,17 +143,26 @@ fun ConversationScreen(
                                 .widthIn(max = 300.dp)
                                 .clickable { selectedMessage = msg },
                             colors = CardDefaults.cardColors(
-                                containerColor = if (outgoing) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                                containerColor = if (outgoing) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
                                 else SurfaceElevated
                             )
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(msg.body, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    text = "${dateFmt.format(Date(msg.timestamp))} · ${msg.status.name}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                androidx.compose.animation.AnimatedContent(
+                                    targetState = statusLabel,
+                                    label = "msgStatus"
+                                ) { label ->
+                                    Text(
+                                        text = if (outgoing) "${dateFmt.format(Date(msg.timestamp))} · $label"
+                                        else dateFmt.format(Date(msg.timestamp)),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (outgoing) statusColor else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                msg.statusDetail?.takeIf { msg.status == com.relaysms.app.data.model.MessageStatus.FAILED }?.let { err ->
+                                    Text(err, style = MaterialTheme.typography.labelSmall, color = com.relaysms.app.ui.theme.StatusError)
+                                }
                             }
                         }
                     }

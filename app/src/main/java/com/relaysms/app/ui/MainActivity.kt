@@ -8,11 +8,24 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.relaysms.app.RelaySmsApp
 import com.relaysms.app.role.DefaultSmsRoleHelper
 import com.relaysms.app.ui.navigation.RelayNavHost
 import com.relaysms.app.ui.theme.RelaySmsTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -22,12 +35,20 @@ class MainActivity : ComponentActivity() {
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* Permissions state is re-checked dynamically inside AdminSettingsScreen */ }
+    ) { grants ->
+        if (grants[Manifest.permission.READ_SMS] == true) {
+            triggerHistoricalSync()
+        }
+    }
 
     private val roleRequestLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        isDefaultSmsState.value = DefaultSmsRoleHelper.isDefaultSmsApp(this)
+        val nowDefault = DefaultSmsRoleHelper.isDefaultSmsApp(this)
+        isDefaultSmsState.value = nowDefault
+        if (nowDefault) {
+            triggerHistoricalSync()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -36,33 +57,63 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
         isDefaultSmsState.value = DefaultSmsRoleHelper.isDefaultSmsApp(this)
         requestRequiredPermissions()
+        if (hasReadSmsPermission()) {
+            triggerHistoricalSync()
+        }
 
         val app = application as RelaySmsApp
         setContent {
             RelaySmsTheme {
-                RelayNavHost(
-                    app = app,
-                    isDefaultSms = isDefaultSmsState.value,
-                    initialRecipient = initialRecipientState.value,
-                    initialBody = initialBodyState.value,
-                    onConsumeInitialIntent = {
-                        initialRecipientState.value = null
-                        initialBodyState.value = null
-                    },
-                    onRequestDefaultSmsRole = {
-                        DefaultSmsRoleHelper.buildRequestRoleIntent(this)?.let { roleIntent ->
-                            roleRequestLauncher.launch(roleIntent)
-                        }
-                    },
-                    onRequestPermissions = { requestRequiredPermissions() }
+                var started by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) { started = true }
+                val alpha by animateFloatAsState(
+                    targetValue = if (started) 1f else 0f,
+                    animationSpec = tween(320),
+                    label = "startupFade"
                 )
+                Box(modifier = Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha }) {
+                    RelayNavHost(
+                        app = app,
+                        isDefaultSms = isDefaultSmsState.value,
+                        initialRecipient = initialRecipientState.value,
+                        initialBody = initialBodyState.value,
+                        onConsumeInitialIntent = {
+                            initialRecipientState.value = null
+                            initialBodyState.value = null
+                        },
+                        onRequestDefaultSmsRole = {
+                            DefaultSmsRoleHelper.buildRequestRoleIntent(this@MainActivity)?.let { roleIntent ->
+                                roleRequestLauncher.launch(roleIntent)
+                            }
+                        },
+                        onRequestPermissions = { requestRequiredPermissions() }
+                    )
+                }
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        isDefaultSmsState.value = DefaultSmsRoleHelper.isDefaultSmsApp(this)
+        val nowDefault = DefaultSmsRoleHelper.isDefaultSmsApp(this)
+        if (nowDefault && !isDefaultSmsState.value) {
+            triggerHistoricalSync()
+        }
+        isDefaultSmsState.value = nowDefault
+    }
+
+    private fun hasReadSmsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_SMS
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun triggerHistoricalSync() {
+        val app = application as RelaySmsApp
+        lifecycleScope.launch {
+            app.smsRepository.syncExistingSmsFromSystem()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

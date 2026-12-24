@@ -92,7 +92,21 @@ fun RelayNavHost(
         NavHost(
             navController = navController,
             startDestination = "messages",
-            modifier = Modifier.padding(innerPadding)
+            modifier = Modifier.padding(innerPadding),
+            enterTransition = {
+                androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240)) +
+                    androidx.compose.animation.slideInHorizontally(androidx.compose.animation.core.tween(240)) { it / 16 }
+            },
+            exitTransition = {
+                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180))
+            },
+            popEnterTransition = {
+                androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220))
+            },
+            popExitTransition = {
+                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)) +
+                    androidx.compose.animation.slideOutHorizontally(androidx.compose.animation.core.tween(180)) { it / 16 }
+            }
         ) {
             composable("messages") {
                 MessagesScreen(

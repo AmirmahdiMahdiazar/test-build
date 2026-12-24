@@ -179,13 +179,150 @@ class SmsRepository(
         )
     }
 
+    suspend fun syncExistingSmsFromSystem(
+        pageSize: Int = 200,
+        maxMessages: Int = 2500,
+        onProgress: (imported: Int) -> Unit = {}
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val contactCache = HashMap<String, String?>()
+            val touchedAddresses = LinkedHashSet<String>()
+            var importedCount = 0
+            var offset = 0
+
+            val projection = arrayOf(
+                Telephony.Sms._ID,
+                Telephony.Sms.ADDRESS,
+                Telephony.Sms.BODY,
+                Telephony.Sms.DATE,
+                Telephony.Sms.TYPE,
+                Telephony.Sms.STATUS,
+                Telephony.Sms.SUBSCRIPTION_ID
+            )
+
+            while (offset < maxMessages) {
+                val uri = Telephony.Sms.CONTENT_URI
+                val sortOrder = "${Telephony.Sms.DATE} DESC LIMIT $pageSize OFFSET $offset"
+                var rowsInPage = 0
+
+                context.contentResolver.query(uri, projection, null, null, sortOrder)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(Telephony.Sms._ID)
+                    val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+                    val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
+                    val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
+                    val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
+                    val statusIdx = cursor.getColumnIndex(Telephony.Sms.STATUS)
+                    val subIdx = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+
+                    val activeSims = getActiveSims().associateBy { it.subscriptionId }
+
+                    while (cursor.moveToNext()) {
+                        rowsInPage++
+                        val telephonyId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
+                        val address = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty().trim() else ""
+                        if (address.isEmpty()) continue
+
+                        if (telephonyId > 0 && database.messageDao().countByTelephonyId(telephonyId) > 0) {
+                            continue
+                        }
+
+                        val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                        val timestamp = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                        val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else Telephony.Sms.MESSAGE_TYPE_INBOX
+                        val sysStatus = if (statusIdx >= 0) cursor.getInt(statusIdx) else Telephony.Sms.STATUS_NONE
+                        val subId = if (subIdx >= 0) cursor.getInt(subIdx) else -1
+
+                        val direction = if (type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
+                            MessageDirection.INCOMING
+                        } else {
+                            MessageDirection.OUTGOING
+                        }
+
+                        if (database.messageDao().countComposite(address, timestamp, body, direction) > 0) {
+                            continue
+                        }
+
+                        val status = when (type) {
+                            Telephony.Sms.MESSAGE_TYPE_INBOX -> MessageStatus.RECEIVED
+                            Telephony.Sms.MESSAGE_TYPE_FAILED -> MessageStatus.FAILED
+                            Telephony.Sms.MESSAGE_TYPE_OUTBOX, Telephony.Sms.MESSAGE_TYPE_QUEUED -> MessageStatus.SENDING
+                            else -> if (sysStatus == Telephony.Sms.STATUS_COMPLETE) MessageStatus.DELIVERED else MessageStatus.SENT
+                        }
+
+                        val contactName = contactCache.getOrPut(normalizeAddress(address)) {
+                            resolveContactName(address)
+                        }
+                        val simSlot = activeSims[subId]?.slotIndex ?: -1
+
+                        database.messageDao().insert(
+                            MessageEntity(
+                                address = address,
+                                contactName = contactName,
+                                body = body,
+                                timestamp = timestamp,
+                                direction = direction,
+                                status = status,
+                                simSlot = simSlot,
+                                subscriptionId = subId,
+                                telephonyId = telephonyId.takeIf { it > 0 },
+                                sequenceNumber = telephonyId.takeIf { it > 0 }?.let { "SMS-$it" },
+                                statusUpdatedAt = timestamp
+                            )
+                        )
+                        touchedAddresses.add(address)
+                        importedCount++
+                    }
+                } ?: break
+
+                onProgress(importedCount)
+                if (rowsInPage < pageSize) break
+                offset += pageSize
+            }
+
+            touchedAddresses.forEach { addr ->
+                refreshConversationSummary(addr)
+            }
+            importedCount
+        }
+    }
+
+    suspend fun refreshConversationSummary(address: String) = withContext(Dispatchers.IO) {
+        val latest = database.messageDao().getLatestForAddress(address)
+        if (latest == null) {
+            database.conversationDao().deleteByAddress(address)
+        } else {
+            val contactName = latest.contactName ?: resolveContactName(address)
+            database.conversationDao().upsert(
+                ConversationEntity(
+                    address = address,
+                    contactName = contactName,
+                    lastMessagePreview = latest.body.take(120),
+                    lastTimestamp = latest.timestamp,
+                    unreadCount = 0,
+                    lastSimSlot = latest.simSlot
+                )
+            )
+        }
+    }
+
     suspend fun sendSmsMessage(
         destination: String,
         body: String,
         subscriptionId: Int = -1
     ): Result<MessageEntity> = withContext(Dispatchers.IO) {
+        val activeSims = getActiveSims()
+        val resolvedSubId = when {
+            subscriptionId > 0 && activeSims.any { it.subscriptionId == subscriptionId } -> subscriptionId
+            else -> SubscriptionManager.getDefaultSmsSubscriptionId().takeIf { it > 0 }
+                ?: activeSims.firstOrNull()?.subscriptionId
+                ?: -1
+        }
+        val resolvedSlot = activeSims.firstOrNull { it.subscriptionId == resolvedSubId }?.slotIndex ?: -1
         val contactName = resolveContactName(destination)
         val now = System.currentTimeMillis()
+        val smsManager = getSmsManager(resolvedSubId)
+        val partCount = runCatching { smsManager.divideMessage(body).size.coerceAtLeast(1) }.getOrDefault(1)
+
         val msg = MessageEntity(
             address = destination,
             contactName = contactName,
@@ -193,7 +330,12 @@ class SmsRepository(
             timestamp = now,
             direction = MessageDirection.OUTGOING,
             status = MessageStatus.SENDING,
-            subscriptionId = subscriptionId
+            simSlot = resolvedSlot,
+            subscriptionId = resolvedSubId,
+            expectedParts = partCount,
+            sentParts = 0,
+            deliveredParts = 0,
+            statusUpdatedAt = now
         )
         val messageId = database.messageDao().insert(msg)
         database.conversationDao().upsert(
@@ -202,33 +344,55 @@ class SmsRepository(
                 contactName = contactName,
                 lastMessagePreview = body.take(120),
                 lastTimestamp = now,
-                unreadCount = 0
+                unreadCount = 0,
+                lastSimSlot = resolvedSlot
             )
         )
 
-        dispatchRawSms(
+        // Dispatch is strictly separated from Telephony provider writes so a provider
+        // permission/insert warning never falsely marks a sent SMS as FAILED.
+        val dispatchResult = dispatchRawSms(
             destination = destination,
             body = body,
-            subscriptionId = subscriptionId,
+            subscriptionId = resolvedSubId,
             action = SmsSentStatusReceiver.ACTION_SMS_SENT,
             extraId = messageId,
             extraKey = SmsSentStatusReceiver.EXTRA_MESSAGE_ID
-        ).onSuccess {
-            runCatching {
-                val values = ContentValues().apply {
-                    put(Telephony.Sms.ADDRESS, destination)
-                    put(Telephony.Sms.BODY, body)
-                    put(Telephony.Sms.DATE, now)
-                    put(Telephony.Sms.READ, 1)
-                }
-                context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
-            }
-            Result.success(msg.copy(id = messageId, status = MessageStatus.SENT))
-        }.onFailure { err ->
-            database.messageDao().updateStatus(messageId, MessageStatus.FAILED)
-            return@withContext Result.failure(err)
+        )
+
+        if (dispatchResult.isFailure) {
+            val errMsg = dispatchResult.exceptionOrNull()?.message ?: "Unable to submit SMS to carrier"
+            database.messageDao().updateStatusWithDetail(
+                id = messageId,
+                status = MessageStatus.FAILED,
+                detail = errMsg
+            )
+            return@withContext Result.failure(dispatchResult.exceptionOrNull() ?: IllegalStateException(errMsg))
         }
-        Result.success(msg.copy(id = messageId, status = MessageStatus.SENDING))
+
+        // Write to system Sent provider on a best-effort basis after successful queue.
+        val telephonyId = runCatching {
+            val values = ContentValues().apply {
+                put(Telephony.Sms.ADDRESS, destination)
+                put(Telephony.Sms.BODY, body)
+                put(Telephony.Sms.DATE, now)
+                put(Telephony.Sms.READ, 1)
+                put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_OUTBOX)
+            }
+            context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
+                ?.lastPathSegment?.toLongOrNull()
+        }.getOrNull()
+
+        val updated = msg.copy(
+            id = messageId,
+            telephonyId = telephonyId,
+            sequenceNumber = telephonyId?.let { "SMS-$it" },
+            status = MessageStatus.SENDING
+        )
+        if (telephonyId != null) {
+            database.messageDao().update(updated)
+        }
+        Result.success(updated)
     }
 
     fun dispatchRawSms(
@@ -238,35 +402,46 @@ class SmsRepository(
         action: String,
         extraId: Long,
         extraKey: String
-    ): Result<Unit> = runCatching {
+    ): Result<Int> = runCatching {
         val smsManager = getSmsManager(subscriptionId)
         val parts = smsManager.divideMessage(body)
-        val sentIntents = ArrayList<PendingIntent>(parts.size)
-        val deliveredIntents = ArrayList<PendingIntent>(parts.size)
+        val totalParts = parts.size.coerceAtLeast(1)
+        val sentIntents = ArrayList<PendingIntent>(totalParts)
+        val deliveredIntents = ArrayList<PendingIntent>(totalParts)
+        val nonce = System.currentTimeMillis() and 0xFFFFL
 
         parts.indices.forEach { index ->
+            val sentReqCode = (((action.hashCode() and 0x7F) shl 20) xor ((extraId.toInt() and 0x3FFF) shl 6) xor (index and 0x3F))
             val sentIntent = Intent(action).apply {
                 setPackage(context.packageName)
                 putExtra(extraKey, extraId)
                 putExtra(SmsSentStatusReceiver.EXTRA_PART_INDEX, index)
+                putExtra(SmsSentStatusReceiver.EXTRA_TOTAL_PARTS, totalParts)
+                putExtra(SmsSentStatusReceiver.EXTRA_SUBSCRIPTION_ID, subscriptionId)
+                putExtra(SmsSentStatusReceiver.EXTRA_ATTEMPT_NONCE, nonce)
             }
             sentIntents.add(
                 PendingIntent.getBroadcast(
                     context,
-                    ((extraId * 100) + index).toInt(),
+                    sentReqCode,
                     sentIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
             )
             if (action == SmsSentStatusReceiver.ACTION_SMS_SENT) {
+                val delReqCode = sentReqCode xor 0x40000000
                 val deliveredIntent = Intent(SmsSentStatusReceiver.ACTION_SMS_DELIVERED).apply {
                     setPackage(context.packageName)
                     putExtra(extraKey, extraId)
+                    putExtra(SmsSentStatusReceiver.EXTRA_PART_INDEX, index)
+                    putExtra(SmsSentStatusReceiver.EXTRA_TOTAL_PARTS, totalParts)
+                    putExtra(SmsSentStatusReceiver.EXTRA_SUBSCRIPTION_ID, subscriptionId)
+                    putExtra(SmsSentStatusReceiver.EXTRA_ATTEMPT_NONCE, nonce)
                 }
                 deliveredIntents.add(
                     PendingIntent.getBroadcast(
                         context,
-                        ((extraId * 100) + index + 50).toInt(),
+                        delReqCode,
                         deliveredIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
@@ -291,6 +466,7 @@ class SmsRepository(
                 deliveredIntents.firstOrNull()
             )
         }
+        totalParts
     }
 
     private fun getSmsManager(subscriptionId: Int): SmsManager {

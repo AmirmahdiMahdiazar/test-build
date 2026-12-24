@@ -61,11 +61,26 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): MessageEntity?
 
+    @Query("SELECT COUNT(*) FROM messages WHERE telephonyId = :telephonyId")
+    suspend fun countByTelephonyId(telephonyId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM messages WHERE address = :address AND timestamp = :timestamp AND body = :body AND direction = :direction")
+    suspend fun countComposite(address: String, timestamp: Long, body: String, direction: MessageDirection): Int
+
+    @Query("SELECT * FROM messages WHERE address = :address ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestForAddress(address: String): MessageEntity?
+
     @Query("SELECT * FROM messages WHERE body LIKE '%' || :query || '%' OR address LIKE '%' || :query || '%' ORDER BY timestamp DESC")
     fun searchMessages(query: String): Flow<List<MessageEntity>>
 
     @Insert
     suspend fun insert(message: MessageEntity): Long
+
+    @Update
+    suspend fun update(message: MessageEntity)
+
+    @Query("UPDATE messages SET status = :status, statusDetail = :detail, statusUpdatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateStatusWithDetail(id: Long, status: MessageStatus, detail: String?, updatedAt: Long = System.currentTimeMillis())
 
     @Query("UPDATE messages SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Long, status: MessageStatus)
@@ -81,6 +96,9 @@ interface MessageDao {
 interface RegexRuleDao {
     @Query("SELECT * FROM regex_rules ORDER BY priority ASC, updatedAt DESC")
     fun observeAll(): Flow<List<RegexRuleEntity>>
+
+    @Query("SELECT * FROM regex_rules ORDER BY priority ASC, updatedAt DESC")
+    suspend fun getAllList(): List<RegexRuleEntity>
 
     @Query("SELECT * FROM regex_rules WHERE enabled = 1 ORDER BY priority ASC, updatedAt DESC")
     suspend fun getEnabledRules(): List<RegexRuleEntity>
@@ -164,7 +182,7 @@ interface MonitoredConversationDao {
         ForwardingLogEntity::class,
         ProcessedFingerprintEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 @TypeConverters(RelayTypeConverters::class)
@@ -196,6 +214,17 @@ abstract class RelayDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN expectedParts INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE messages ADD COLUMN sentParts INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN deliveredParts INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN statusDetail TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN statusUpdatedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_telephonyId ON messages (telephonyId)")
+            }
+        }
+
         fun getInstance(context: Context): RelayDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -203,7 +232,7 @@ abstract class RelayDatabase : RoomDatabase() {
                     RelayDatabase::class.java,
                     "relay_sms.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }
